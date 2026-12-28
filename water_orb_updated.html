@@ -1,0 +1,519 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Water Orb Training</title>
+<style>
+  :root { color-scheme: dark; }
+  body {
+    margin: 0;
+    background: #06121f;
+    color: #dff3ff;
+    font-family: system-ui, sans-serif;
+    text-align: center;
+  }
+  h1 { margin: 14px 0 4px; font-size: 22px; }
+  #status { margin: 6px auto; padding: 0 12px; min-height: 22px; }
+  .controls { display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; }
+  button {
+    font-size: 17px;
+    padding: 10px 24px;
+    border: 0;
+    border-radius: 24px;
+    background: #2ea8ff;
+    color: #fff;
+    cursor: pointer;
+  }
+  button:disabled { opacity: .6; cursor: wait; }
+  button:focus-visible { outline: 3px solid #dff3ff; outline-offset: 3px; }
+  #stop { background: #31506a; }
+  canvas {
+    display: block;
+    margin: 10px auto;
+    width: min(96vw, 640px);
+    height: auto;
+    max-height: 72vh;
+    border-radius: 16px;
+    background: #000;
+    object-fit: contain;
+  }
+  .hint { margin: 0 auto 12px; padding: 0 12px; color: #9abbd2; font-size: 13px; }
+</style>
+</head>
+<body>
+<h1>Water Fundamentals: Water Orb</h1>
+<div id="status" role="status" aria-live="polite">Open your hand to form the orb. Close your fist to launch it.</div>
+<div class="controls">
+  <button id="start" type="button">Start camera</button>
+  <button id="stop" type="button" hidden>Stop camera</button>
+</div>
+<canvas id="game" width="640" height="480" aria-label="Camera view and water orb animation"></canvas>
+<video id="video" playsinline muted hidden></video>
+<p class="hint">Use a well-lit area and keep your hand visible in the camera.</p>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script>
+'use strict';
+
+const $ = id => document.getElementById(id);
+const canvas = $('game');
+const ctx = canvas.getContext('2d');
+const video = $('video');
+const startButton = $('start');
+const stopButton = $('stop');
+const statusElement = $('status');
+
+const CONFIG = Object.freeze({
+  cameraWidth: 640,
+  cameraHeight: 480,
+  trackingFps: 30,
+  handLossGraceMs: 350,
+  dropIntervalMs: 85,
+  projectileTrailIntervalMs: 55,
+  maxParticles: 100,
+  maxDeltaTime: 3
+});
+
+const orb = { x: 320, y: 240, radius: 0 };
+const particles = [];
+
+let hand = null;
+let orbState = 'idle'; // idle | forming | released
+let projectile = null;
+let cameraStream = null;
+let hands = null;
+let trackingActive = false;
+let renderingActive = false;
+let trackingInFlight = false;
+let starting = false;
+let trackingFrameId = 0;
+let renderFrameId = 0;
+let lastInferenceTime = 0;
+let nextTrackingAttemptAt = 0;
+let lastFrameTime = 0;
+let lastDropTime = 0;
+let lastProjectileTrailTime = 0;
+let lastHandSeenAt = 0;
+let consecutiveTrackingErrors = 0;
+
+const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+
+function setStatus(message) {
+  statusElement.textContent = message;
+}
+
+function getGesture(landmarks) {
+  if (!Array.isArray(landmarks) || landmarks.length < 21) return 'unknown';
+
+  // Ignore malformed landmark data rather than allowing NaN values into the animation.
+  for (const point of landmarks) {
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return 'unknown';
+  }
+
+  // Basic geometric classifier: count the four fingers other than the thumb.
+  const fingers = [[8, 6], [12, 10], [16, 14], [20, 18]];
+  const extendedCount = fingers.filter(([tip, joint]) =>
+    distance(landmarks[tip], landmarks[0]) > distance(landmarks[joint], landmarks[0])
+  ).length;
+
+  if (extendedCount >= 3) return 'open';
+  if (extendedCount <= 1) return 'fist';
+  return 'neutral';
+}
+
+function addParticle(particle) {
+  if (particles.length >= CONFIG.maxParticles) particles.shift();
+  particles.push(particle);
+}
+
+function spawnOrbDroplet(time) {
+  if (time - lastDropTime < CONFIG.dropIntervalMs) return;
+  lastDropTime = time;
+
+  const angle = Math.random() * Math.PI * 2;
+  const radius = orb.radius + 18;
+  addParticle({
+    kind: 'inward',
+    x: orb.x + Math.cos(angle) * radius,
+    y: orb.y + Math.sin(angle) * radius,
+    angle,
+    distance: radius,
+    life: 1,
+    size: 3 + Math.random() * 2
+  });
+}
+
+function releaseOrb() {
+  if (orbState !== 'forming') return;
+  if (orb.radius < 12) {
+    // A very quick fist gesture cancels formation instead of launching a delayed orb.
+    orbState = 'idle';
+    return;
+  }
+
+  projectile = {
+    x: orb.x,
+    y: orb.y,
+    radius: Math.max(18, orb.radius),
+    life: 1
+  };
+  orbState = 'released';
+  lastProjectileTrailTime = 0;
+
+  // A short outward splash makes the release gesture immediately visible.
+  for (let i = 0; i < 16; i++) {
+    const angle = (Math.PI * 2 * i) / 16;
+    const speed = 2.5 + Math.random() * 2.5;
+    addParticle({
+      kind: 'burst',
+      x: orb.x,
+      y: orb.y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      life: 1,
+      size: 2 + Math.random() * 2
+    });
+  }
+}
+
+function drawOrb(x, y, radius, alpha = 1, time = 0) {
+  if (radius <= 1 || alpha <= 0) return;
+  const pulse = Math.sin(time / 150) * 3;
+  const r = Math.max(1, radius + pulse);
+  const gradient = ctx.createRadialGradient(
+    x - r / 3, y - r / 3, r / 10,
+    x, y, r
+  );
+  gradient.addColorStop(0, `rgba(235,250,255,${0.95 * alpha})`);
+  gradient.addColorStop(0.5, `rgba(60,170,255,${0.7 * alpha})`);
+  gradient.addColorStop(1, `rgba(20,90,220,${0.15 * alpha})`);
+  ctx.fillStyle = gradient;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function updateAndDrawParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const particle = particles[i];
+    particle.life -= (particle.kind === 'burst' ? 0.025 : 0.035) * dt;
+
+    if (particle.kind === 'inward') {
+      particle.distance = Math.max(0, particle.distance - 1.8 * dt);
+      particle.angle += 0.05 * dt;
+      particle.x = orb.x + Math.cos(particle.angle) * particle.distance;
+      particle.y = orb.y + Math.sin(particle.angle) * particle.distance;
+    } else {
+      particle.x += particle.vx * dt;
+      particle.y += particle.vy * dt;
+      particle.vy += 0.035 * dt;
+    }
+
+    if (particle.life <= 0) {
+      particles.splice(i, 1);
+      continue;
+    }
+
+    ctx.fillStyle = `rgba(130,210,255,${clamp(particle.life, 0, 1)})`;
+    ctx.beginPath();
+    ctx.arc(particle.x, particle.y, particle.size, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function updateGesture(time, dt) {
+  const gesture = hand ? getGesture(hand) : 'missing';
+
+  if (hand) {
+    lastHandSeenAt = time;
+    const x = (1 - hand[9].x) * canvas.width;
+    const y = hand[9].y * canvas.height;
+    orb.x += (x - orb.x) * (1 - Math.pow(0.75, dt));
+    orb.y += (y - orb.y) * (1 - Math.pow(0.75, dt));
+
+    if (gesture === 'open' && orbState !== 'released') {
+      orbState = 'forming';
+    } else if (gesture === 'fist' && orbState === 'forming') {
+      releaseOrb();
+    }
+    // A neutral/uncertain pose does not accidentally launch the orb.
+  } else if (lastHandSeenAt && time - lastHandSeenAt > CONFIG.handLossGraceMs) {
+    // Losing tracking is not interpreted as a fist or a release gesture.
+    if (orbState === 'forming') orbState = 'idle';
+  }
+
+  const targetRadius = orbState === 'forming' ? 65 : 0;
+  const easing = orbState === 'forming' ? 1 - Math.pow(0.95, dt) : 1 - Math.pow(0.85, dt);
+  orb.radius += (targetRadius - orb.radius) * easing;
+
+  if (orbState === 'forming') spawnOrbDroplet(time);
+
+  if (projectile) {
+    projectile.y -= 7.5 * dt;
+    projectile.life -= 0.006 * dt;
+
+    if (time - lastProjectileTrailTime >= CONFIG.projectileTrailIntervalMs) {
+      lastProjectileTrailTime = time;
+      const angle = Math.random() * Math.PI * 2;
+      addParticle({
+        kind: 'burst',
+        x: projectile.x + Math.cos(angle) * projectile.radius * 0.65,
+        y: projectile.y + Math.sin(angle) * projectile.radius * 0.65,
+        vx: (Math.random() - 0.5) * 1.3,
+        vy: 1 + Math.random() * 1.5,
+        life: 0.7,
+        size: 2 + Math.random() * 2
+      });
+    }
+
+    if (projectile.life <= 0 || projectile.y + projectile.radius < 0) {
+      projectile = null;
+      if (orbState === 'released') orbState = 'idle';
+    }
+  }
+}
+
+function draw(time) {
+  renderFrameId = 0;
+  if (!renderingActive || document.hidden) return;
+
+  const dt = lastFrameTime ? clamp((time - lastFrameTime) / 16.67, 0, CONFIG.maxDeltaTime) : 1;
+  lastFrameTime = time;
+
+  if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+    ctx.save();
+    ctx.translate(canvas.width, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    ctx.restore();
+  } else {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+  }
+
+  updateGesture(time, dt);
+
+  if (orb.radius > 1) {
+    drawOrb(orb.x, orb.y, orb.radius, 1, time);
+  }
+
+  if (projectile) {
+    drawOrb(projectile.x, projectile.y, projectile.radius, projectile.life, time);
+  }
+
+  updateAndDrawParticles(dt);
+  renderFrameId = requestAnimationFrame(draw);
+}
+
+function onHandResults(results) {
+  const landmarks = results.multiHandLandmarks?.[0] || null;
+  hand = landmarks && getGesture(landmarks) !== 'unknown' ? landmarks : null;
+  if (hand) lastHandSeenAt = performance.now();
+}
+
+function scheduleTracking() {
+  if (!trackingActive || document.hidden || trackingFrameId) return;
+  trackingFrameId = requestAnimationFrame(trackFrame);
+}
+
+async function trackFrame(time) {
+  trackingFrameId = 0;
+  if (!trackingActive || document.hidden) return;
+
+  const frameInterval = 1000 / CONFIG.trackingFps;
+  if (time - lastInferenceTime >= frameInterval &&
+      time >= nextTrackingAttemptAt &&
+      !trackingInFlight &&
+      video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+    lastInferenceTime = time;
+    trackingInFlight = true;
+
+    try {
+      await hands.send({ image: video });
+      if (consecutiveTrackingErrors > 0) {
+        consecutiveTrackingErrors = 0;
+        setStatus('Tracking recovered. Open your hand to form the orb; close your fist to launch it.');
+      }
+    } catch (error) {
+      // A failed inference has no trustworthy hand result; discard the previous frame.
+      hand = null;
+      consecutiveTrackingErrors += 1;
+      const backoff = Math.min(250 * (2 ** Math.min(consecutiveTrackingErrors - 1, 3)), 2000);
+      nextTrackingAttemptAt = performance.now() + backoff;
+      console.error('Hand tracking error:', error);
+
+      if (consecutiveTrackingErrors >= 2) {
+        setStatus('Hand tracking is having trouble. Keep the camera connected and try again.');
+      }
+    } finally {
+      trackingInFlight = false;
+    }
+  }
+
+  scheduleTracking();
+}
+
+function startLoops() {
+  if (!trackingActive || document.hidden) return;
+  lastFrameTime = 0;
+  scheduleTracking();
+  if (!renderFrameId) renderFrameId = requestAnimationFrame(draw);
+}
+
+function stopLoops() {
+  if (trackingFrameId) cancelAnimationFrame(trackingFrameId);
+  if (renderFrameId) cancelAnimationFrame(renderFrameId);
+  trackingFrameId = 0;
+  renderFrameId = 0;
+}
+
+async function releaseResources() {
+  trackingActive = false;
+  renderingActive = false;
+  stopLoops();
+
+  hand = null;
+  projectile = null;
+  orbState = 'idle';
+  orb.radius = 0;
+  particles.length = 0;
+  lastHandSeenAt = 0;
+
+  if (video.srcObject) {
+    video.pause();
+    video.srcObject = null;
+  }
+
+  if (cameraStream) {
+    for (const track of cameraStream.getTracks()) {
+      track.removeEventListener('ended', onCameraTrackEnded);
+      track.stop();
+    }
+    cameraStream = null;
+  }
+
+  if (hands) {
+    const oldHands = hands;
+    hands = null;
+    try {
+      await oldHands.close();
+    } catch (error) {
+      console.warn('Could not fully close hand-tracking resources:', error);
+    }
+  }
+
+  trackingInFlight = false;
+  consecutiveTrackingErrors = 0;
+  nextTrackingAttemptAt = 0;
+}
+
+function onCameraTrackEnded() {
+  void stopExperience('Camera disconnected. Start the camera again to continue.');
+}
+
+async function stopExperience(message = 'Camera stopped.') {
+  await releaseResources();
+  startButton.hidden = false;
+  startButton.disabled = false;
+  stopButton.hidden = true;
+  setStatus(message);
+}
+
+async function startExperience() {
+  if (starting || trackingActive) return;
+  starting = true;
+  startButton.disabled = true;
+  setStatus('Requesting camera access...');
+
+  try {
+    if (!window.isSecureContext) {
+      throw new Error('Camera access requires HTTPS or localhost. Open this page from a secure origin.');
+    }
+    if (!navigator.mediaDevices?.getUserMedia) {
+      throw new Error('This browser does not support camera access. Try a recent version of Chrome or Edge.');
+    }
+    if (typeof window.Hands !== 'function') {
+      throw new Error('Hand tracking did not load. Check your internet connection and reload the page.');
+    }
+
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        width: { ideal: CONFIG.cameraWidth },
+        height: { ideal: CONFIG.cameraHeight },
+        facingMode: 'user'
+      }
+    });
+
+    for (const track of cameraStream.getVideoTracks()) {
+      track.addEventListener('ended', onCameraTrackEnded, { once: true });
+    }
+
+    video.srcObject = cameraStream;
+    await video.play();
+
+    if (!video.videoWidth || !video.videoHeight) {
+      throw new Error('The camera started but did not provide a usable video frame.');
+    }
+
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    orb.x = canvas.width / 2;
+    orb.y = canvas.height / 2;
+
+    hands = new Hands({
+      locateFile: file => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}`
+    });
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.6,
+      minTrackingConfidence: 0.5
+    });
+    hands.onResults(onHandResults);
+    await hands.initialize();
+
+    trackingActive = true;
+    renderingActive = true;
+    startButton.hidden = true;
+    stopButton.hidden = false;
+    setStatus('Open hand = form the orb. Close your fist = launch it.');
+    startLoops();
+  } catch (error) {
+    console.error('Could not start Water Orb Training:', error);
+    await releaseResources();
+    startButton.hidden = false;
+    startButton.disabled = false;
+    stopButton.hidden = true;
+    setStatus(`Could not start: ${error.message || 'Unknown error.'}`);
+  } finally {
+    starting = false;
+  }
+}
+
+startButton.addEventListener('click', startExperience);
+stopButton.addEventListener('click', () => {
+  void stopExperience();
+});
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    hand = null;
+    stopLoops();
+  } else if (trackingActive) {
+    startLoops();
+  }
+});
+
+// Release any active camera/model resources if the page is being discarded.
+window.addEventListener('pagehide', () => {
+  // Stop the camera immediately; releaseResources also closes the MediaPipe instance.
+  void releaseResources();
+  startButton.hidden = false;
+  startButton.disabled = false;
+  stopButton.hidden = true;
+});
+</script>
+</body>
+</html>
