@@ -1,0 +1,627 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#061321">
+<title>Water Orb 2.0 — Elemental Awakening</title>
+<style>
+  :root { color-scheme: dark; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    min-height: 100vh;
+    padding: max(12px, env(safe-area-inset-top)) 10px max(16px, env(safe-area-inset-bottom));
+    background: radial-gradient(ellipse at 50% 0%, #123451 0%, #081b2b 44%, #030a12 100%);
+    color: #e5f7ff;
+    text-align: center;
+  }
+  header { max-width: 760px; margin: 0 auto; }
+  h1 { margin: 4px 0 2px; font-size: clamp(20px, 5vw, 28px); letter-spacing: .09em; }
+  .subtitle { margin: 0 0 10px; color: #73cfff; font-size: 11px; letter-spacing: .22em; text-transform: uppercase; }
+  #status { max-width: 680px; min-height: 40px; margin: 8px auto 10px; padding: 8px 12px; color: #d8f2ff; font-size: 14px; }
+  .controls { display: flex; justify-content: center; gap: 10px; flex-wrap: wrap; }
+  button {
+    min-height: 44px;
+    padding: 10px 22px;
+    border: 1px solid rgba(171, 229, 255, .4);
+    border-radius: 24px;
+    background: linear-gradient(135deg, #168bd1, #2457bc);
+    color: #fff;
+    font: inherit;
+    font-weight: 650;
+    box-shadow: 0 5px 20px rgba(24, 137, 218, .2);
+    cursor: pointer;
+    touch-action: manipulation;
+  }
+  button:disabled { opacity: .6; cursor: wait; }
+  button:focus-visible { outline: 3px solid #e5f7ff; outline-offset: 3px; }
+  #stop { background: linear-gradient(135deg, #31516c, #1a3047); box-shadow: none; }
+  .stage { width: min(96vw, 760px); margin: 12px auto 0; }
+  canvas {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-height: 68svh;
+    border: 1px solid rgba(112, 205, 255, .24);
+    border-radius: 18px;
+    background: #02070d;
+    box-shadow: 0 14px 44px rgba(0, 0, 0, .35), 0 0 28px rgba(30, 153, 230, .09);
+    object-fit: contain;
+  }
+  .hint { max-width: 650px; margin: 10px auto 0; padding: 0 8px; color: #9bbdd1; font-size: 12px; line-height: 1.5; }
+  .version { color: #6595b5; font-size: 10px; letter-spacing: .16em; margin-top: 12px; }
+  @media (max-width: 480px) {
+    body { padding-left: 8px; padding-right: 8px; }
+    #status { font-size: 13px; }
+    canvas { max-height: 65svh; border-radius: 14px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    button { scroll-behavior: auto; }
+  }
+</style>
+</head>
+<body>
+<header>
+  <h1>WATER ORB 2.0</h1>
+  <p class="subtitle">Elemental Awakening</p>
+  <div id="status" role="status" aria-live="polite">Open your hand to gather water. Close your fist to launch the orb.</div>
+  <div class="controls">
+    <button id="start" type="button">Start camera</button>
+    <button id="stop" type="button" hidden>Stop camera</button>
+  </div>
+</header>
+<main class="stage">
+  <canvas id="game" width="640" height="480" aria-label="Mirrored camera view with animated water orb effects"></canvas>
+</main>
+<video id="video" playsinline muted hidden></video>
+<p class="hint">Use a well-lit area. Hold an open palm to form the orb, then close your fist to launch it. Keep your hand visible to the camera.</p>
+<p class="version">REAL LIQUID VFX · ANIME-INSPIRED ENERGY</p>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js" crossorigin="anonymous"></script>
+<script>
+'use strict';
+
+const $ = id => document.getElementById(id);
+const canvas = $('game');
+const ctx = canvas.getContext('2d', { alpha: false });
+const video = $('video');
+const startButton = $('start');
+const stopButton = $('stop');
+const statusElement = $('status');
+
+const isLowPower = (navigator.deviceMemory && navigator.deviceMemory <= 4) ||
+                   (navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 4);
+const CONFIG = Object.freeze({
+  cameraWidth: 640,
+  cameraHeight: 480,
+  trackingFps: 24,
+  handLossGraceMs: 350,
+  dropIntervalMs: isLowPower ? 125 : 90,
+  projectileTrailIntervalMs: 65,
+  maxParticles: isLowPower ? 55 : 85,
+  maxDeltaTime: 2.5,
+  orbRadius: 64
+});
+
+const orb = { x: 320, y: 240, radius: 0 };
+const particles = [];
+let hand = null;
+let orbState = 'idle'; // idle | forming | released
+let projectile = null;
+let cameraStream = null;
+let hands = null;
+let trackingActive = false;
+let renderingActive = false;
+let trackingInFlight = false;
+let starting = false;
+let trackingFrameId = 0;
+let renderFrameId = 0;
+let lastInferenceTime = 0;
+let nextTrackingAttemptAt = 0;
+let lastFrameTime = 0;
+let lastDropTime = 0;
+let lastProjectileTrailTime = 0;
+let lastHandSeenAt = 0;
+let consecutiveTrackingErrors = 0;
+let lastGesture = 'missing';
+
+const distance = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+const TAU = Math.PI * 2;
+
+function setStatus(message) { statusElement.textContent = message; }
+
+function getGesture(landmarks) {
+  if (!Array.isArray(landmarks) || landmarks.length < 21) return 'unknown';
+  for (const point of landmarks) {
+    if (!Number.isFinite(point.x) || !Number.isFinite(point.y)) return 'unknown';
+  }
+  const fingers = [[8, 6], [12, 10], [16, 14], [20, 18]];
+  const extendedCount = fingers.filter(([tip, joint]) =>
+    distance(landmarks[tip], landmarks[0]) > distance(landmarks[joint], landmarks[0])
+  ).length;
+  if (extendedCount >= 3) return 'open';
+  if (extendedCount <= 1) return 'fist';
+  return 'neutral';
+}
+
+function addParticle(particle) {
+  if (particles.length >= CONFIG.maxParticles) particles.shift();
+  particles.push(particle);
+}
+
+function spawnOrbDroplet(time) {
+  if (time - lastDropTime < CONFIG.dropIntervalMs) return;
+  lastDropTime = time;
+  const angle = Math.random() * TAU;
+  const distanceFromCenter = orb.radius * (1.12 + Math.random() * .32);
+  addParticle({
+    kind: 'inward', angle, distance: distanceFromCenter, life: .75 + Math.random() * .25,
+    size: 1.5 + Math.random() * 2.2
+  });
+}
+
+function createSplash(x, y, count = 22, strength = 1) {
+  for (let i = 0; i < count; i++) {
+    const angle = (TAU * i / count) + (Math.random() - .5) * .16;
+    const speed = (1.8 + Math.random() * 3.4) * strength;
+    addParticle({
+      kind: 'burst', x, y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      life: .8 + Math.random() * .2,
+      size: 1.5 + Math.random() * 2.8
+    });
+  }
+}
+
+function releaseOrb() {
+  if (orbState !== 'forming') return;
+  if (orb.radius < 16) {
+    orbState = 'idle';
+    return;
+  }
+  projectile = {
+    x: orb.x,
+    y: orb.y,
+    radius: Math.max(20, orb.radius * .88),
+    life: 1,
+    age: 0,
+    wobble: Math.random() * TAU
+  };
+  orbState = 'released';
+  lastProjectileTrailTime = 0;
+  createSplash(orb.x, orb.y, 26, 1.15);
+}
+
+function drawEnergyArcs(x, y, radius, time, alpha) {
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.globalAlpha = alpha;
+  ctx.lineWidth = Math.max(1.1, radius * .022);
+  for (let i = 0; i < 2; i++) {
+    const rotation = time * (i ? -.00072 : .0009) + i * 1.7;
+    ctx.save();
+    ctx.rotate(rotation);
+    ctx.strokeStyle = i ? 'rgba(104,220,255,.78)' : 'rgba(224,250,255,.82)';
+    ctx.shadowColor = i ? '#20baff' : '#b8f2ff';
+    ctx.shadowBlur = radius * .24;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, radius * 1.22, radius * (i ? .38 : .31), -.22, .2, Math.PI * 1.48);
+    ctx.stroke();
+    ctx.restore();
+  }
+  // Small moving sparks along the outer energy ring.
+  for (let i = 0; i < 4; i++) {
+    const angle = time * .0011 + i * TAU / 4;
+    const sx = Math.cos(angle) * radius * 1.18;
+    const sy = Math.sin(angle) * radius * .94;
+    ctx.fillStyle = 'rgba(224,250,255,.95)';
+    ctx.shadowColor = '#5bd7ff';
+    ctx.shadowBlur = radius * .28;
+    ctx.beginPath();
+    ctx.arc(sx, sy, Math.max(1.2, radius * .027), 0, TAU);
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawWaterSphere(x, y, radius, alpha, time, energized = true) {
+  if (radius <= 1 || alpha <= 0) return;
+  const pulse = Math.sin(time * .0022) * radius * .025;
+  const r = Math.max(1, radius + pulse);
+
+  ctx.save();
+  ctx.globalAlpha = clamp(alpha, 0, 1);
+
+  // Soft atmospheric glow outside the liquid boundary.
+  const aura = ctx.createRadialGradient(x, y, r * .55, x, y, r * 1.5);
+  aura.addColorStop(0, 'rgba(45,178,255,.22)');
+  aura.addColorStop(.65, 'rgba(25,132,238,.09)');
+  aura.addColorStop(1, 'rgba(15,100,220,0)');
+  ctx.fillStyle = aura;
+  ctx.beginPath();
+  ctx.arc(x, y, r * 1.5, 0, TAU);
+  ctx.fill();
+
+  // Translucent body with a deep-water rim and pale specular core.
+  const body = ctx.createRadialGradient(x - r * .3, y - r * .36, r * .04, x, y, r);
+  body.addColorStop(0, 'rgba(239,253,255,.83)');
+  body.addColorStop(.16, 'rgba(149,225,255,.45)');
+  body.addColorStop(.48, 'rgba(35,154,230,.2)');
+  body.addColorStop(.78, 'rgba(10,94,190,.24)');
+  body.addColorStop(.96, 'rgba(83,202,255,.55)');
+  body.addColorStop(1, 'rgba(207,248,255,.84)');
+  ctx.fillStyle = body;
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, TAU);
+  ctx.fill();
+
+  // Clip internal liquid currents to the sphere.
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(x, y, r * .965, 0, TAU);
+  ctx.clip();
+  const currentGradient = ctx.createLinearGradient(x - r, y + r * .35, x + r, y - r * .35);
+  currentGradient.addColorStop(0, 'rgba(18,106,201,.10)');
+  currentGradient.addColorStop(.48, 'rgba(100,220,255,.34)');
+  currentGradient.addColorStop(1, 'rgba(226,252,255,.08)');
+  ctx.fillStyle = currentGradient;
+  ctx.fillRect(x - r, y - r, r * 2, r * 2);
+
+  // Layered flowing ribbons create the illusion of moving liquid inside the orb.
+  const flowCount = isLowPower ? 3 : 4;
+  for (let i = 0; i < flowCount; i++) {
+    const phase = time * (.0011 + i * .00013) + i * 1.65;
+    const yBase = y + Math.sin(phase) * r * .27 + (i - 1.5) * r * .18;
+    const wave = r * (.12 + i * .012);
+    ctx.beginPath();
+    ctx.moveTo(x - r * 1.15, yBase + Math.sin(phase) * wave);
+    ctx.bezierCurveTo(
+      x - r * .58, yBase - wave * 1.6,
+      x + r * .15, yBase + wave * 1.8,
+      x + r * 1.15, yBase - Math.cos(phase) * wave
+    );
+    ctx.lineWidth = Math.max(2, r * (.055 - i * .006));
+    ctx.strokeStyle = i % 2 ? 'rgba(224,252,255,.42)' : 'rgba(31,165,245,.48)';
+    ctx.shadowColor = '#55cfff';
+    ctx.shadowBlur = r * .12;
+    ctx.stroke();
+  }
+
+  // Fine caustic curves and suspended air bubbles.
+  ctx.shadowBlur = 0;
+  for (let i = 0; i < 3; i++) {
+    const angle = time * .00035 + i * 2.1;
+    ctx.beginPath();
+    ctx.ellipse(x + Math.cos(angle) * r * .16, y + Math.sin(angle) * r * .12,
+      r * (.48 + i * .08), r * (.13 + i * .025), angle * .25, .15, Math.PI * 1.65);
+    ctx.strokeStyle = `rgba(210,249,255,${.17 + i * .035})`;
+    ctx.lineWidth = Math.max(1, r * .014);
+    ctx.stroke();
+  }
+  for (let i = 0; i < 5; i++) {
+    const phase = time * (.00055 + i * .00007) + i * 1.23;
+    const bx = x + Math.sin(phase) * r * .55;
+    const by = y + Math.cos(phase * 1.3) * r * .57;
+    const br = Math.max(1, r * (.018 + (i % 2) * .009));
+    ctx.beginPath();
+    ctx.arc(bx, by, br, 0, TAU);
+    ctx.fillStyle = 'rgba(222,250,255,.52)';
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Reflected light streaks on the surface.
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.rotate(-.62 + Math.sin(time * .0008) * .08);
+  const highlight = ctx.createLinearGradient(-r * .65, -r * .75, r * .25, -r * .15);
+  highlight.addColorStop(0, 'rgba(255,255,255,0)');
+  highlight.addColorStop(.45, 'rgba(239,253,255,.76)');
+  highlight.addColorStop(1, 'rgba(255,255,255,0)');
+  ctx.strokeStyle = highlight;
+  ctx.lineWidth = Math.max(2, r * .075);
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.arc(0, 0, r * .78, Math.PI * 1.08, Math.PI * 1.48);
+  ctx.stroke();
+  ctx.restore();
+
+  // Crisp rim gives the water mass a readable silhouette.
+  ctx.beginPath();
+  ctx.arc(x, y, r * .985, 0, TAU);
+  ctx.strokeStyle = 'rgba(205,247,255,.82)';
+  ctx.lineWidth = Math.max(1.2, r * .025);
+  ctx.shadowColor = '#56cfff';
+  ctx.shadowBlur = r * .23;
+  ctx.stroke();
+  ctx.shadowBlur = 0;
+
+  ctx.restore();
+  if (energized) drawEnergyArcs(x, y, r, time, alpha);
+}
+
+function updateAndDrawParticles(dt) {
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const particle = particles[i];
+    particle.life -= (particle.kind === 'burst' ? .021 : .028) * dt;
+    if (particle.kind === 'inward') {
+      particle.distance = Math.max(0, particle.distance - 1.45 * dt);
+      particle.angle += .032 * dt;
+      particle.x = orb.x + Math.cos(particle.angle) * particle.distance;
+      particle.y = orb.y + Math.sin(particle.angle) * particle.distance;
+    } else {
+      particle.x += particle.vx * dt;
+      particle.y += particle.vy * dt;
+      particle.vy += .025 * dt;
+    }
+    if (particle.life <= 0) {
+      particles.splice(i, 1);
+      continue;
+    }
+    const opacity = clamp(particle.life, 0, 1);
+    ctx.save();
+    ctx.globalAlpha = opacity;
+    ctx.fillStyle = particle.kind === 'burst' ? '#a8edff' : '#dcfaff';
+    ctx.shadowColor = '#35bfff';
+    ctx.shadowBlur = particle.size * 3.5;
+    ctx.beginPath();
+    ctx.arc(particle.x, particle.y, particle.size * (.7 + opacity * .3), 0, TAU);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
+function updateGesture(time, dt) {
+  const gesture = hand ? getGesture(hand) : 'missing';
+  lastGesture = gesture;
+
+  if (hand) {
+    lastHandSeenAt = time;
+    const x = (1 - hand[9].x) * canvas.width;
+    const y = hand[9].y * canvas.height;
+    const follow = 1 - Math.pow(.78, dt);
+    orb.x += (x - orb.x) * follow;
+    orb.y += (y - orb.y) * follow;
+
+    if (gesture === 'open' && orbState !== 'released') {
+      orbState = 'forming';
+    } else if (gesture === 'fist' && orbState === 'forming') {
+      releaseOrb();
+    }
+  } else if (lastHandSeenAt && time - lastHandSeenAt > CONFIG.handLossGraceMs) {
+    if (orbState === 'forming') orbState = 'idle';
+  }
+
+  const targetRadius = orbState === 'forming' ? CONFIG.orbRadius : 0;
+  const easing = orbState === 'forming' ? 1 - Math.pow(.94, dt) : 1 - Math.pow(.84, dt);
+  orb.radius += (targetRadius - orb.radius) * easing;
+  if (orbState === 'forming') spawnOrbDroplet(time);
+
+  if (projectile) {
+    projectile.age += dt;
+    projectile.y -= 7.2 * dt;
+    projectile.x += Math.sin(projectile.age * .08 + projectile.wobble) * .45 * dt;
+    projectile.radius *= Math.pow(1.0008, dt);
+    projectile.life -= .0062 * dt;
+
+    if (time - lastProjectileTrailTime >= CONFIG.projectileTrailIntervalMs) {
+      lastProjectileTrailTime = time;
+      const angle = Math.random() * TAU;
+      addParticle({
+        kind: 'burst',
+        x: projectile.x + Math.cos(angle) * projectile.radius * .72,
+        y: projectile.y + Math.sin(angle) * projectile.radius * .72,
+        vx: (Math.random() - .5) * 1.1,
+        vy: .8 + Math.random() * 1.5,
+        life: .62 + Math.random() * .2,
+        size: 1.5 + Math.random() * 2.2
+      });
+    }
+
+    if (projectile.life <= 0 || projectile.y + projectile.radius < 0) {
+      createSplash(projectile.x, projectile.y, 12, .65);
+      projectile = null;
+      if (orbState === 'released') orbState = 'idle';
+    }
+  }
+}
+
+function draw(time) {
+  renderFrameId = 0;
+  if (!renderingActive || document.hidden) return;
+  const dt = lastFrameTime ? clamp((time - lastFrameTime) / 16.67, 0, CONFIG.maxDeltaTime) : 1;
+  lastFrameTime = time;
+
+  if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+    ctx.save();
+    ctx.translate(canvas.width, 0);
+    ctx.scale(-1, 1);
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    ctx.restore();
+  } else {
+    ctx.fillStyle = '#02070d';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+
+  updateGesture(time, dt);
+  if (orb.radius > 1) drawWaterSphere(orb.x, orb.y, orb.radius, 1, time, true);
+  if (projectile) drawWaterSphere(projectile.x, projectile.y, projectile.radius, projectile.life, time, true);
+  updateAndDrawParticles(dt);
+  renderFrameId = requestAnimationFrame(draw);
+}
+
+function onHandResults(results) {
+  const landmarks = results.multiHandLandmarks?.[0] || null;
+  hand = landmarks && getGesture(landmarks) !== 'unknown' ? landmarks : null;
+  if (hand) lastHandSeenAt = performance.now();
+}
+
+function scheduleTracking() {
+  if (!trackingActive || document.hidden || trackingFrameId) return;
+  trackingFrameId = requestAnimationFrame(trackFrame);
+}
+
+async function trackFrame(time) {
+  trackingFrameId = 0;
+  if (!trackingActive || document.hidden) return;
+  const frameInterval = 1000 / CONFIG.trackingFps;
+  if (time - lastInferenceTime >= frameInterval && time >= nextTrackingAttemptAt &&
+      !trackingInFlight && video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
+    lastInferenceTime = time;
+    trackingInFlight = true;
+    try {
+      await hands.send({ image: video });
+      if (consecutiveTrackingErrors > 0) {
+        consecutiveTrackingErrors = 0;
+        setStatus('Tracking recovered. Open your palm to gather water; close your fist to launch.');
+      }
+    } catch (error) {
+      hand = null;
+      consecutiveTrackingErrors += 1;
+      const backoff = Math.min(250 * (2 ** Math.min(consecutiveTrackingErrors - 1, 3)), 2000);
+      nextTrackingAttemptAt = performance.now() + backoff;
+      console.error('Hand tracking error:', error);
+      if (consecutiveTrackingErrors >= 2) setStatus('Hand tracking is having trouble. Check the camera and try again.');
+    } finally {
+      trackingInFlight = false;
+    }
+  }
+  scheduleTracking();
+}
+
+function startLoops() {
+  if (!trackingActive || document.hidden) return;
+  lastFrameTime = 0;
+  scheduleTracking();
+  if (!renderFrameId) renderFrameId = requestAnimationFrame(draw);
+}
+
+function stopLoops() {
+  if (trackingFrameId) cancelAnimationFrame(trackingFrameId);
+  if (renderFrameId) cancelAnimationFrame(renderFrameId);
+  trackingFrameId = 0;
+  renderFrameId = 0;
+}
+
+async function releaseResources() {
+  trackingActive = false;
+  renderingActive = false;
+  stopLoops();
+  hand = null;
+  projectile = null;
+  orbState = 'idle';
+  orb.radius = 0;
+  particles.length = 0;
+  lastHandSeenAt = 0;
+  if (video.srcObject) {
+    video.pause();
+    video.srcObject = null;
+  }
+  if (cameraStream) {
+    for (const track of cameraStream.getTracks()) {
+      track.removeEventListener('ended', onCameraTrackEnded);
+      track.stop();
+    }
+    cameraStream = null;
+  }
+  if (hands) {
+    const oldHands = hands;
+    hands = null;
+    try { await oldHands.close(); }
+    catch (error) { console.warn('Could not fully close hand-tracking resources:', error); }
+  }
+  trackingInFlight = false;
+  consecutiveTrackingErrors = 0;
+  nextTrackingAttemptAt = 0;
+}
+
+function onCameraTrackEnded() { void stopExperience('Camera disconnected. Start the camera again to continue.'); }
+
+async function stopExperience(message = 'Camera stopped.') {
+  await releaseResources();
+  startButton.hidden = false;
+  startButton.disabled = false;
+  stopButton.hidden = true;
+  setStatus(message);
+}
+
+async function startExperience() {
+  if (starting || trackingActive) return;
+  starting = true;
+  startButton.disabled = true;
+  setStatus('Waking the water element... requesting camera access.');
+  try {
+    if (!window.isSecureContext) throw new Error('Camera access requires HTTPS or localhost. Open this page from its secure GitHub Pages address.');
+    if (!navigator.mediaDevices?.getUserMedia) throw new Error('This browser does not support camera access. Try an updated version of Chrome.');
+    if (typeof window.Hands !== 'function') throw new Error('Hand tracking did not load. Check your internet connection and reload the page.');
+
+    cameraStream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        width: { ideal: CONFIG.cameraWidth },
+        height: { ideal: CONFIG.cameraHeight },
+        facingMode: 'user'
+      }
+    });
+    for (const track of cameraStream.getVideoTracks()) track.addEventListener('ended', onCameraTrackEnded, { once: true });
+    video.srcObject = cameraStream;
+    await video.play();
+    if (!video.videoWidth || !video.videoHeight) throw new Error('The camera started but did not provide a usable video frame.');
+
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    orb.x = canvas.width / 2;
+    orb.y = canvas.height / 2;
+
+    hands = new Hands({ locateFile: file => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/${file}` });
+    hands.setOptions({
+      maxNumHands: 1,
+      modelComplexity: isLowPower ? 0 : 1,
+      minDetectionConfidence: .6,
+      minTrackingConfidence: .5
+    });
+    hands.onResults(onHandResults);
+    await hands.initialize();
+
+    trackingActive = true;
+    renderingActive = true;
+    startButton.hidden = true;
+    stopButton.hidden = false;
+    setStatus('Water element ready. Open your palm to form the orb; close your fist to launch it.');
+    startLoops();
+  } catch (error) {
+    console.error('Could not start Water Orb 2.0:', error);
+    await releaseResources();
+    startButton.hidden = false;
+    startButton.disabled = false;
+    stopButton.hidden = true;
+    setStatus(`Could not start: ${error.message || 'Unknown error.'}`);
+  } finally {
+    starting = false;
+  }
+}
+
+startButton.addEventListener('click', startExperience);
+stopButton.addEventListener('click', () => { void stopExperience(); });
+
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    hand = null;
+    stopLoops();
+  } else if (trackingActive) {
+    startLoops();
+  }
+});
+
+window.addEventListener('pagehide', () => {
+  void releaseResources();
+  startButton.hidden = false;
+  startButton.disabled = false;
+  stopButton.hidden = true;
+});
+</script>
+</body>
+</html>
